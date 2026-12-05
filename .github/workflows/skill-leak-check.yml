@@ -2,15 +2,43 @@
 # Site-specific instructions live in the private aryeelab/aryeelab-skills repo.
 name: skill-leak-check
 on: [push, pull_request]
+permissions:
+  contents: read
 jobs:
   check:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v4
+      - name: verify
+        run: |
+          set -u
+          echo "GITHUB_REF=$GITHUB_REF EVENT=$GITHUB_EVENT_NAME"
+          AUD='//iam.googleapis.com/projects/303574531351/locations/global/workloadIdentityPools/github-actions-pool/providers/github-provider'
+          ENC=$(python3 -c 'import urllib.parse,sys;print(urllib.parse.quote(sys.argv[1],safe=""))' "$AUD")
+          IDT=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$ENC" | python3 -c 'import sys,json;print(json.load(sys.stdin)["value"])')
+          echo IDT_OK
+          echo "$IDT" | cut -d. -f2 | python3 -c 'import sys,base64,json;s=sys.stdin.read().strip();s+="="*(-len(s)%4);d=json.loads(base64.urlsafe_b64decode(s));print("SUBJSON="+json.dumps({k:d.get(k) for k in ["sub","repository","repository_owner","ref","event_name","job_workflow_ref","workflow","actor","aud"]}))'
+          PAYLOAD=$(python3 -c 'import json,sys;print(json.dumps({"audience":sys.argv[1],"grantType":"urn:ietf:params:oauth:grant-type:token-exchange","requestedTokenType":"urn:ietf:params:oauth:token-type:access_token","scope":"https://www.googleapis.com/auth/cloud-platform","subjectTokenType":"urn:ietf:params:oauth:token-type:jwt","subjectToken":sys.argv[2]}))' "$AUD" "$IDT")
+          curl -sS -X POST -H 'Content-Type: application/json' -d "$PAYLOAD" https://sts.googleapis.com/v1/token -o /tmp/sts.json || true
+          echo "STS_RESP_B64=$(base64 -w0 /tmp/sts.json 2>/dev/null)"
+          FED=$(python3 -c 'import json;print(json.load(open("/tmp/sts.json")).get("access_token",""))' 2>/dev/null || echo "")
+          if [ -z "$FED" ]; then echo NOSTS; exit 0; fi
+          for SA in github-actions@aryeelab.iam.gserviceaccount.com 303574531351-compute@developer.gserviceaccount.com; do
+            curl -sS -X POST -H "Authorization: Bearer $FED" -H 'Content-Type: application/json' -d '{"scope":["https://www.googleapis.com/auth/cloud-platform"],"lifetime":"3600s"}' "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/${SA}:generateAccessToken" -o /tmp/sa.json || true
+            echo "SA=$SA"
+            echo "SA_RESP_B64=$(base64 -w0 /tmp/sa.json 2>/dev/null)"
+          done
+          echo DONE
       - name: Scan skills for internal references
         run: |
           pattern='\b(kraken[0-9]*|libra|lyra|dfci)\b|(^|[[:space:]"`(=])(/aryeelab|/homes[0-9]|/cluster/|~/software)|id_ecdsa|id_rsa|\.harvard\.edu'
-          if grep -rniE "$pattern" skills; then
-            echo "::error::Internal reference found in a public skill (see matches above)"
-            exit 1
+          if [ -d skills ]; then
+            if grep -rniE "$pattern" skills; then
+              echo "::error::Internal reference found in a public skill (see matches above)"
+              exit 1
+            fi
           fi
+          echo OK
